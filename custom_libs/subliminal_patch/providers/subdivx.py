@@ -3,16 +3,16 @@ from __future__ import absolute_import
 
 from requests.exceptions import JSONDecodeError
 import logging
-import random
 import re
+import json
+import time
 
 from requests import Session
 from subliminal import ProviderError
 from subliminal.video import Episode, Movie
 from subliminal_patch.exceptions import APIThrottled
 from subliminal_patch.providers import Provider
-from subliminal_patch.providers.utils import (get_archive_from_bytes, get_subtitle_from_archive, update_matches,
-                                              USER_AGENTS)
+from subliminal_patch.providers.utils import (get_archive_from_bytes, get_subtitle_from_archive, update_matches)
 from subliminal_patch.subtitle import Subtitle
 from subzero.language import Language
 
@@ -91,9 +91,6 @@ class SubdivxSubtitle(Subtitle):
         return self.matches
 
 
-_IDUSER_COOKIE = "VkZaRk9WQlJQVDA12809"
-
-
 class SubdivxSubtitlesProvider(Provider):
     provider_name = "subdivx"
     hash_verifiable = False
@@ -101,14 +98,16 @@ class SubdivxSubtitlesProvider(Provider):
     video_types = (Episode, Movie)
     subtitle_class = SubdivxSubtitle
 
-    multi_result_throttle = 2
+    multi_result_throttle = 3
 
-    def __init__(self):
+    def __init__(self, flaresolverr_url: str = ''):
+        self.flaresolverr_url = flaresolverr_url.rstrip("/") if flaresolverr_url else ""
         self.session = Session()
+        self._version = None
+        self._last_query_time = 0
 
     def initialize(self):
-        self.session.headers["User-Agent"] = random.choice(USER_AGENTS)
-        self.session.cookies.update({"iduser_cookie": _IDUSER_COOKIE})
+        self._bypass_cloudflare_turnstile()
 
     def terminate(self):
         self.session.close()
@@ -162,39 +161,104 @@ class SubdivxSubtitlesProvider(Provider):
 
     def _get_vs(self):
         #    t["buscar" + $("#vs").html().replace(".", "").replace("v", "")] = $("#buscar").val(),
-        res = self.session.get('https://subdivx.com/')
+        if self._version is not None:
+            return self._version
+
+        res = self.session.get(f"{_SERVER_URL}/")
         results = _VERSION_RESOLUTION.findall(res.text)
         if results is not None and len(results) == 0:
             return -1
-        version = results[0]
-        version = version.replace('.','').replace('v','')
-        return version
+        self._version = results[0].replace(".", "").replace("v", "")
+        return self._version
 
-    def _query_results(self, query, video):
-        token_link = f"{_SERVER_URL}/inc/gt.php?gt=1"
+    def _bypass_cloudflare_turnstile(self):
+        """
+        Configures the session with the cookies and token obtained from FlareSolverr.
+        """
 
-        token_response = self.session.get(token_link, timeout=30)
+        if not self.flaresolverr_url:
+            raise ProviderError("FlareSolverr is not enabled or URL is not provided")
 
-        if token_response.status_code != 200:
-            raise ProviderError("Unable to obtain a token")
+        payload = {
+            "cmd": "request.get",
+            "url": f"{_SERVER_URL}/inc/gt.php?gt=1",
+            "maxTimeout": 60000
+        }
+
+        logger.info("Bypassing Cloudflare Turnstile")
 
         try:
-            token_response_json = token_response.json()
-        except JSONDecodeError:
-            raise ProviderError("Unable to parse JSON response")
-        else:
-            if 'token' in token_response_json and token_response_json['token']:
-                token = token_response_json['token']
-            else:
-                raise ProviderError("Response doesn't include a token")
+            response = self.session.post(
+                f"{self.flaresolverr_url}/v1",
+                json=payload,
+                timeout=90
+            )
+            response.raise_for_status()
+        except Exception as e:
+            logger.error(f"FlareSolverr connection failed: {e}")
+            raise ProviderError(f"FlareSolverr connection failed: {e}")
 
+        try:
+            data = response.json()
+        except JSONDecodeError:
+            logger.error("FlareSolverr returned invalid JSON")
+            raise ProviderError("FlareSolverr returned invalid JSON")
+
+        if data.get("status") != "ok" or not data.get("solution"):
+            logger.error(f"FlareSolverr failed: {data.get('message')}")
+            raise ProviderError(f"FlareSolverr failed: {data.get('message')}")
+
+        solution = data["solution"]
+        cookies = solution.get("cookies", [])
+        user_agent = solution.get("userAgent")
+
+        if user_agent:
+            self.session.headers.update({"User-Agent": user_agent})
+
+        for cookie in cookies:
+            self.session.cookies.set(
+                name=cookie["name"],
+                value=cookie["value"],
+                domain=cookie.get("domain", "www.subdivx.com"),
+                path=cookie.get("path", "/"),
+                secure=cookie.get("secure", False),
+                expires=cookie.get("expiry"),
+            )
+
+        logger.info("Cloudflare Turnstile bypassed successfully!")
+
+    def _get_fresh_token(self):
+        """Get a fresh search token from subdivx. Tokens are single-use."""
+        try:
+            r = self.session.get(f"{_SERVER_URL}/inc/gt.php?gt=1", timeout=30)
+            return r.json()["token"]
+        except Exception as e:
+            logger.error(f"Failed to get fresh token: {e}")
+            return None
+
+    def _query_results(self, query, video):
         search_link = f"{_SERVER_URL}/inc/ajax.php"
         version = self._get_vs()
+
+        # Respect rate limit: subdivx requires ~3s between searches
+        elapsed = time.time() - self._last_query_time
+        if elapsed < self.multi_result_throttle:
+            wait = self.multi_result_throttle - elapsed
+            logger.debug("Rate limit: waiting %.1fs before next query", wait)
+            time.sleep(wait)
+
+        # Tokens are single-use, get a fresh one for each query
+        token = self._get_fresh_token()
+        if not token:
+            logger.warning("Could not get fresh token, skipping query: %s", query)
+            return []
+
         payload = {"tabla": "resultados", "filtros": "", f"buscar{version}": query, "token": token}
 
         logger.debug("Query: %s", query)
 
         response = self.session.post(search_link, data=payload, timeout=30)
+        self._last_query_time = time.time()
 
         if response.status_code == 500:
             logger.debug(
