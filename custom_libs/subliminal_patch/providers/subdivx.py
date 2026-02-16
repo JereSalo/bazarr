@@ -100,14 +100,27 @@ class SubdivxSubtitlesProvider(Provider):
 
     multi_result_throttle = 3
 
+    _CF_COOKIE_MAX_AGE = 600  # Refresh Cloudflare cookies every 10 minutes
+
     def __init__(self, flaresolverr_url: str = ''):
         self.flaresolverr_url = flaresolverr_url.rstrip("/") if flaresolverr_url else ""
         self.session = Session()
         self._version = None
         self._last_query_time = 0
+        self._cf_cookie_time = 0
 
     def initialize(self):
+        self._refresh_cf_cookies()
+
+    def _refresh_cf_cookies(self):
+        """Refresh Cloudflare cookies if they are stale."""
+        elapsed = time.time() - self._cf_cookie_time
+        if elapsed < self._CF_COOKIE_MAX_AGE:
+            return
+        logger.debug("Refreshing Cloudflare cookies (age: %.0fs)", elapsed)
         self._bypass_cloudflare_turnstile()
+        self._cf_cookie_time = time.time()
+        self._version = None  # Reset cached version
 
     def terminate(self):
         self.session.close()
@@ -242,6 +255,10 @@ class SubdivxSubtitlesProvider(Provider):
 
     def _query_results(self, query, video):
         search_link = f"{_SERVER_URL}/inc/ajax.php"
+
+        # Ensure Cloudflare cookies are fresh
+        self._refresh_cf_cookies()
+
         version = self._get_vs()
 
         # Respect rate limit: subdivx requires ~3s between searches
@@ -270,6 +287,23 @@ class SubdivxSubtitlesProvider(Provider):
                 query,
             )
             return []
+
+        # Empty response likely means Cloudflare cookies expired; refresh and retry once
+        if response.status_code == 200 and len(response.content) == 0:
+            logger.info("Empty response from subdivx, refreshing Cloudflare cookies and retrying")
+            self._cf_cookie_time = 0  # Force refresh
+            self._refresh_cf_cookies()
+            version = self._get_vs()
+            token = self._get_fresh_token()
+            if not token:
+                return []
+            payload = {"tabla": "resultados", "filtros": "", f"buscar{version}": query, "token": token}
+            time.sleep(self.multi_result_throttle)
+            response = self.session.post(search_link, data=payload, timeout=30)
+            self._last_query_time = time.time()
+            if len(response.content) == 0:
+                logger.warning("Still empty response after cookie refresh for query: %s", query)
+                return []
 
         # Ensure it was successful
         response.raise_for_status()
