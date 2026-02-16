@@ -120,11 +120,15 @@ class SubdivxSubtitlesProvider(Provider):
         titles = [video.series if episode else video.title]
 
         try:
-            titles.extend(video.alternative_series if episode else video.alternative_titles)
+            alt_titles = list(video.alternative_series if episode else video.alternative_titles)
         except:
             pass
         else:
-            titles = titles[:5]  # limit alt titles
+            # Prioritize Latin-script titles (subdivx is a Spanish subtitle site)
+            latin = [t for t in alt_titles if any(c.isascii() and c.isalpha() for c in t)]
+            non_latin = [t for t in alt_titles if t not in latin]
+            titles.extend(latin + non_latin)
+            titles = titles[:8]  # limit alt titles
 
         logger.debug("Titles to look at: %s", titles)
 
